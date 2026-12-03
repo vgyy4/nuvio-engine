@@ -54,6 +54,16 @@ constexpr int peer_reconnect_floor_seconds = 4;
 constexpr int piece_request_timeout_seconds = 4;
 constexpr int request_queue_seconds = 1;
 constexpr int maximum_outstanding_requests_per_peer = 64;
+// piece_request_timeout_seconds/request_queue_seconds above are tuned tight so a
+// playback stream abandons a slow peer quickly and keeps the next few seconds of
+// video arriving on time. A bulk download has no such deadline, and the same tight
+// values just make it re-request blocks from a peer before a normal, if slightly
+// slow, reply can land, and queue too little work per peer to pipeline well over
+// higher-latency links - both directly throttle achievable throughput. While every
+// active stream in the engine is a bulk download (no playback stream is being
+// read), update_session_tick() swaps in these more patient values instead.
+constexpr int bulk_piece_request_timeout_seconds = 20;
+constexpr int bulk_request_queue_seconds = 3;
 // iOS blocks multicast (LSD) and the UPnP SSDP probe without the multicast
 // networking entitlement; they only produce failed sends there. NAT-PMP is
 // unicast and stays enabled.
@@ -1669,19 +1679,43 @@ private:
         if (shutting_down_) {
             return;
         }
-        const auto streaming = std::ranges::any_of(handles_, [&](const auto& entry) {
-            return stream_bridge_->has_stream_for_torrent(entry.first);
-        });
-        if (streaming == fast_session_tick_) {
-            return;
+        bool streaming = false;
+        bool playback_active = false;
+        for (const auto& [id, handle] : handles_) {
+            static_cast<void>(handle);
+            if (!stream_bridge_->has_stream_for_torrent(id)) {
+                continue;
+            }
+            streaming = true;
+            if (stream_bridge_->has_playback_reader(id)) {
+                playback_active = true;
+            }
         }
-        lt::settings_pack settings;
-        settings.set_int(
-            lt::settings_pack::tick_interval,
-            streaming ? streaming_session_tick_milliseconds : idle_session_tick_milliseconds
-        );
-        session_.apply_settings(std::move(settings));
-        fast_session_tick_ = streaming;
+        if (streaming != fast_session_tick_) {
+            lt::settings_pack settings;
+            settings.set_int(
+                lt::settings_pack::tick_interval,
+                streaming ? streaming_session_tick_milliseconds : idle_session_tick_milliseconds
+            );
+            session_.apply_settings(std::move(settings));
+            fast_session_tick_ = streaming;
+        }
+        const auto wants_patient_requests = streaming && !playback_active;
+        if (wants_patient_requests != patient_request_tuning_) {
+            lt::settings_pack settings;
+            settings.set_int(
+                lt::settings_pack::request_timeout,
+                wants_patient_requests
+                    ? bulk_piece_request_timeout_seconds
+                    : piece_request_timeout_seconds
+            );
+            settings.set_int(
+                lt::settings_pack::request_queue_time,
+                wants_patient_requests ? bulk_request_queue_seconds : request_queue_seconds
+            );
+            session_.apply_settings(std::move(settings));
+            patient_request_tuning_ = wants_patient_requests;
+        }
     }
 
     // connections_limit is shared by the whole session and libtorrent only
@@ -2107,6 +2141,7 @@ private:
     bool shutting_down_ = false;
     bool dht_ready_ = false;
     bool fast_session_tick_ = false;
+    bool patient_request_tuning_ = false;
     lt::session session_;
     std::unique_ptr<LibtorrentStreamBridge> stream_bridge_;
 };
